@@ -229,19 +229,25 @@ namespace WatchSync.Engine
             {
                 var ids = other.Ids;
                 var showKeys = new[] { ids.ShowTvdb != null ? "tvdb:" + ids.ShowTvdb : null, ids.ShowTmdb != null ? "tmdb:" + ids.ShowTmdb : null, ids.ShowImdb != null ? "imdb:" + ids.ShowImdb : null };
-                string show = null;
-                foreach (var k in showKeys) if (k != null && idx.Shows.TryGetValue(k, out var rk)) { show = rk.FirstOrDefault(); break; }
-                if (show != null)
+                // Try every show Plex has for these ids: a show Plex removed and re-added leaves
+                // its old key behind in the index, and that one now answers 404.
+                var shows = new List<string>();
+                foreach (var k in showKeys) if (k != null && idx.Shows.TryGetValue(k, out var rk)) foreach (var x in rk) if (!shows.Contains(x)) shows.Add(x);
+                foreach (var show in shows)
                 {
-                    var eps = await Episodes(show, ct).ConfigureAwait(false);
+                    List<object> eps;
+                    try { eps = await Episodes(show, ct).ConfigureAwait(false); }
+                    catch (HttpRequestException e) when (NotFound(e)) { Forget(show); continue; }
                     var hit = eps.FirstOrDefault(m => ids.Season != null && J.I(m, "parentIndex") == ids.Season && J.I(m, "index") == ids.Episode)
                            ?? eps.FirstOrDefault(m => Guids(m).Overlaps(new[] { ids.Tvdb != null ? "tvdb://" + ids.Tvdb : "-", ids.Tmdb != null ? "tmdb://" + ids.Tmdb : "-", ids.Imdb != null ? "imdb://" + ids.Imdb : "-" }));
-                    if (hit != null) keys.Add(J.S(hit, "ratingKey"));
+                    if (hit != null) { keys.Add(J.S(hit, "ratingKey")); break; }
                 }
             }
             if (keys.Count == 0) return null;
             var h = await For(user, ct).ConfigureAwait(false);
-            var d = MC(await h.Get($"/library/metadata/{string.Join(",", keys.Distinct())}?includeGuids=1", ct).ConfigureAwait(false));
+            object d;
+            try { d = MC(await h.Get($"/library/metadata/{string.Join(",", keys.Distinct())}?includeGuids=1", ct).ConfigureAwait(false)); }
+            catch (HttpRequestException e) when (NotFound(e)) { foreach (var k in keys) Forget(k); return null; }
             var es = MarkHidden(await ToEntries(J.A(d, "Metadata"), ct).ConfigureAwait(false), await Shown(h, ct).ConfigureAwait(false));
             return es.Count == 0 ? null : LocalEmby.Merge(es);
         }
@@ -436,6 +442,25 @@ namespace WatchSync.Engine
                 ["s"] = i.Shows.ToDictionary(k => k.Key, k => (object)k.Value.Cast<object>().ToList()),
                 ["n"] = i.Newest.ToDictionary(k => k.Key, k => (object)k.Value),
             });
+        }
+
+        static bool NotFound(HttpRequestException e) => e.Message.StartsWith("HTTP 404");
+
+        /// <summary>Drop a key Plex no longer has from the index, so it isn't tried again.</summary>
+        void Forget(string ratingKey)
+        {
+            var idx = _index;
+            if (idx == null) return;
+            int n = 0;
+            lock (idx)
+            {
+                foreach (var map in new[] { idx.Movies, idx.Shows })
+                    foreach (var kv in map.ToList())
+                        if (kv.Value.Remove(ratingKey)) { n++; if (kv.Value.Count == 0) map.Remove(kv.Key); }
+                if (n > 0) Save(idx);
+            }
+            lock (_episodes) _episodes.Remove(ratingKey);
+            if (n > 0) _log.Info($"Plex index: dropped {ratingKey}, which Plex no longer has");
         }
 
         /// <summary>Forget the index so it's rebuilt from scratch (after titles were removed from Plex).</summary>
